@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# pve-nonag -- hide the "No valid subscription" dialog on a Proxmox VE node
+# and keep it hidden across proxmox-widget-toolkit upgrades (dpkg hook).
+#
+# Standalone: runs on any PVE 8/9 host, with or without pve-dedicated.
+#
+#   pve-nonag install [--replace] [--quiet]   install hook + patch now
+#   pve-nonag apply                           patch (dpkg hook entry point)
+#   pve-nonag status                          0 patched, 1 patchable, 2 pattern not found,
+#                                             3 toolkit missing
+#   pve-nonag uninstall                       remove hook, restore pristine file
+#
+# Provided freely by Corelix.io - Made in France
+# Author: Amir Moradi
+# License: BSD 3-Clause with Branding Protection
+# https://github.com/corelix-io/pve-dedicated
+set -euo pipefail
+
+readonly NONAG_INSTALL_PATH="/usr/local/sbin/pve-nonag"
+readonly NONAG_PKG="proxmox-widget-toolkit"
+readonly NONAG_MARKER='void({ //Ext.Msg.show'
+readonly NONAG_SED='s/(Ext.Msg.show\(\{\s+title: gettext\('"'"'No valid sub)/void\(\{ \/\/\1/g'
+
+# Overrides exist for the test suite; production uses the defaults.
+NONAG_ROOT="${PVE_NONAG_ROOT:-}"
+NONAG_LIB="${PVE_NONAG_LIB:-/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js}"
+NONAG_STATE_DIR="${PVE_NONAG_STATE_DIR:-/var/lib/pve-nonag}"
+NONAG_APT_DIR="${PVE_NONAG_APT_DIR:-${NONAG_ROOT}/etc/apt/apt.conf.d}"
+NONAG_SBIN="${NONAG_ROOT}${NONAG_INSTALL_PATH}"
+NONAG_HOOK="${NONAG_APT_DIR}/99-pve-nonag"
+NONAG_LEGACY_SCRIPT="${NONAG_ROOT}/usr/local/sbin/pve-dedicated-nonag"
+NONAG_LEGACY_HOOK="${NONAG_APT_DIR}/99-pve-dedicated-nonag"
+
+NONAG_QUIET=false
+NONAG_TMP=""
+
+trap 'if [[ -n "$NONAG_TMP" ]]; then rm -f -- "$NONAG_TMP"; fi' EXIT
+
+nonag_info() {
+    if [[ "$NONAG_QUIET" != true ]]; then
+        echo "pve-nonag: $*"
+    fi
+}
+
+nonag_warn() { echo "pve-nonag: WARNING: $*" >&2; }
+
+nonag_die() {
+    echo "pve-nonag: ERROR: $*" >&2
+    exit 1
+}
+
+nonag_log() { logger -t pve-nonag -- "$*" >/dev/null 2>&1 || true; }
+
+nonag_usage() {
+    cat <<'EOF'
+pve-nonag -- hide the Proxmox VE "No valid subscription" dialog
+
+Usage:
+  pve-nonag install [--replace] [--quiet]
+      Install /usr/local/sbin/pve-nonag and the dpkg hook
+      /etc/apt/apt.conf.d/99-pve-nonag, then patch now. Other nag patchers
+      are listed; --replace removes them. --quiet prints warnings only.
+  pve-nonag apply
+      Patch proxmoxlib.js if needed (run by the dpkg hook). Logs to the
+      journal only (journalctl -t pve-nonag); restarts pveproxy only when
+      the file changed.
+  pve-nonag status
+      Print the toolkit version and the patch state. Exit codes:
+        0 patched   1 patchable   2 pattern not found   3 toolkit missing
+  pve-nonag uninstall
+      Remove the hook, the script and /var/lib/pve-nonag, and restore the
+      pristine proxmoxlib.js.
+  pve-nonag help
+
+Provided freely by Corelix.io - Made in France
+EOF
+}
+
+nonag_require_root() {
+    if [[ -z "$NONAG_ROOT" ]] && (( EUID != 0 )); then
+        nonag_die "must run as root"
+    fi
+}
+
+nonag_toolkit_version() {
+    local version=""
+    version="$(dpkg-query -W -f '${Version}' "$NONAG_PKG" 2>/dev/null)" || version=""
+    echo "${version:-unknown}"
+}
+
+nonag_sha256() { sha256sum -- "$1" | cut -d' ' -f1; }
+
+nonag_is_patched() { grep -qF -- "$NONAG_MARKER" "$1"; }
+
+nonag_backup_path() { echo "${NONAG_STATE_DIR}/proxmoxlib.js.orig-$1"; }
+
+# Render the patched file into a temp file next to the library (same
+# filesystem, so the final mv is atomic). Sets NONAG_TMP.
+nonag_render_patched() {
+    NONAG_TMP="$(mktemp "${NONAG_LIB}.pve-nonag.XXXXXX")" || return 1
+    sed -Ez "$NONAG_SED" "$NONAG_LIB" > "$NONAG_TMP"
+}
+
+nonag_discard_tmp() {
+    if [[ -n "$NONAG_TMP" ]]; then
+        rm -f -- "$NONAG_TMP"
+        NONAG_TMP=""
+    fi
+}
+
+# Move NONAG_TMP over the library, keeping the original owner and mode.
+nonag_commit_tmp() {
+    chmod --reference="$NONAG_LIB" -- "$NONAG_TMP" || return 1
+    chown --reference="$NONAG_LIB" -- "$NONAG_TMP" 2>/dev/null || true
+    mv -f -- "$NONAG_TMP" "$NONAG_LIB" || return 1
+    NONAG_TMP=""
+}
+
+nonag_restart_pveproxy() {
+    if ! systemctl try-restart pveproxy.service >/dev/null 2>&1; then
+        nonag_log "pveproxy restart failed; reload the web UI after: systemctl restart pveproxy"
+    fi
+}
+
+# Write the dpkg hook atomically.
+nonag_write_hook() {
+    mkdir -p -- "$NONAG_APT_DIR"
+    local tmp
+    tmp="$(mktemp "${NONAG_HOOK}.XXXXXX")"
+    cat > "$tmp" <<EOF
+// Installed by pve-nonag: re-hide the subscription dialog after dpkg runs.
+// The guard keeps apt working if the script is removed by hand.
+DPkg::Post-Invoke { "[ -x ${NONAG_INSTALL_PATH} ] && ${NONAG_INSTALL_PATH} apply || true"; };
+EOF
+    chmod 0644 "$tmp"
+    mv -f -- "$tmp" "$NONAG_HOOK"
+}
+
+# Echo every file of another nag patcher, one per line.
+nonag_find_other_patchers() {
+    local -A seen=()
+    local -a candidates=(
+        "${NONAG_ROOT}/etc/cron.daily/pve-nosub"
+        "${NONAG_APT_DIR}/86pve-nags"
+        "${NONAG_ROOT}/usr/share/pve-nag-buster.sh"
+        "${NONAG_APT_DIR}/no-nag-script"
+        "$NONAG_LEGACY_HOOK"
+        "$NONAG_LEGACY_SCRIPT"
+    )
+    local f
+    for f in "${candidates[@]}"; do
+        if [[ -e "$f" ]]; then
+            seen["$f"]=1
+            echo "$f"
+        fi
+    done
+    local dir
+    for dir in "$NONAG_APT_DIR" "${NONAG_ROOT}"/etc/cron.{hourly,daily,weekly,monthly,d}; do
+        [[ -d "$dir" ]] || continue
+        for f in "$dir"/*; do
+            [[ -f "$f" ]] || continue
+            [[ "$f" == "$NONAG_HOOK" ]] && continue
+            [[ -n "${seen[$f]:-}" ]] && continue
+            if grep -qsF 'proxmoxlib.js' "$f"; then
+                seen["$f"]=1
+                echo "$f"
+            fi
+        done
+    done
+}
+
+nonag_remove_legacy() {
+    local f
+    for f in "$NONAG_LEGACY_HOOK" "$NONAG_LEGACY_SCRIPT"; do
+        if [[ -e "$f" ]] || [[ -L "$f" ]]; then
+            rm -f -- "$f"
+            nonag_info "removed legacy pve-dedicated file ${f}"
+        fi
+    done
+}
+
+# Patch the library if needed. Silent on stdout; reports to the journal.
+nonag_apply() {
+    if [[ -e "${NONAG_LIB}.bak" ]]; then
+        rm -f -- "${NONAG_LIB}.bak"
+    fi
+    [[ -f "$NONAG_LIB" ]] || return 0
+
+    if nonag_is_patched "$NONAG_LIB"; then
+        return 0
+    fi
+
+    local version before after backup f
+    version="$(nonag_toolkit_version)"
+    before="$(nonag_sha256 "$NONAG_LIB")"
+
+    mkdir -p -- "$NONAG_STATE_DIR" || {
+        nonag_log "cannot create ${NONAG_STATE_DIR}"
+        return 1
+    }
+
+    nonag_render_patched || {
+        nonag_log "cannot write a temp file next to ${NONAG_LIB}"
+        return 1
+    }
+    after="$(nonag_sha256 "$NONAG_TMP")"
+
+    if [[ "$before" == "$after" ]]; then
+        nonag_discard_tmp
+        local marker="${NONAG_STATE_DIR}/unpatchable-${version}"
+        if [[ ! -e "$marker" ]]; then
+            for f in "${NONAG_STATE_DIR}"/unpatchable-*; do
+                if [[ -e "$f" ]]; then rm -f -- "$f"; fi
+            done
+            : > "$marker"
+            nonag_log "subscription dialog pattern not found in ${NONAG_LIB} (${NONAG_PKG} ${version}); not patched"
+        fi
+        return 0
+    fi
+
+    backup="$(nonag_backup_path "$version")"
+    if [[ ! -e "$backup" ]] && ! cp -p -- "$NONAG_LIB" "$backup"; then
+        nonag_discard_tmp
+        nonag_log "cannot write the pristine backup ${backup}; not patched"
+        return 1
+    fi
+    for f in "${NONAG_STATE_DIR}"/proxmoxlib.js.orig-* "${NONAG_STATE_DIR}"/unpatchable-*; do
+        if [[ -e "$f" ]] && [[ "$f" != "$backup" ]]; then
+            rm -f -- "$f"
+        fi
+    done
+
+    nonag_commit_tmp || {
+        nonag_log "cannot replace ${NONAG_LIB}"
+        return 1
+    }
+    if [[ "$(nonag_sha256 "$NONAG_LIB")" != "$after" ]]; then
+        nonag_log "patched file checksum mismatch in ${NONAG_LIB}"
+        return 1
+    fi
+    nonag_restart_pveproxy
+    nonag_log "subscription dialog hidden (${NONAG_PKG} ${version}); pveproxy restarted"
+}
+
+# Echo the state: patched, patchable, unpatchable or missing.
+nonag_state() {
+    if [[ ! -f "$NONAG_LIB" ]]; then
+        echo missing
+    elif nonag_is_patched "$NONAG_LIB"; then
+        echo patched
+    elif sed -Ez "$NONAG_SED" "$NONAG_LIB" | cmp -s - "$NONAG_LIB"; then
+        echo unpatchable
+    else
+        echo patchable
+    fi
+}
+
+nonag_status() {
+    local version state backup rc
+    version="$(nonag_toolkit_version)"
+    state="$(nonag_state)"
+    backup="$(nonag_backup_path "$version")"
+
+    echo "${NONAG_PKG} ${version}"
+    case "$state" in
+        patched)     echo "state: patched (subscription dialog hidden)"; rc=0 ;;
+        patchable)   echo "state: not patched (run: pve-nonag apply)"; rc=1 ;;
+        unpatchable) echo "state: pattern not found (this toolkit version changed the dialog; pve-nonag needs an update)"; rc=2 ;;
+        *)           echo "state: ${NONAG_LIB} not found (not a Proxmox VE node?)"; rc=3 ;;
+    esac
+    if [[ -f "$NONAG_HOOK" ]]; then
+        echo "hook: ${NONAG_HOOK}"
+    else
+        echo "hook: not installed (run: pve-nonag install)"
+    fi
+    if [[ -f "$backup" ]]; then
+        echo "backup: ${backup}"
+    else
+        echo "backup: none"
+    fi
+    local -a others=()
+    mapfile -t others < <(nonag_find_other_patchers)
+    local f
+    for f in "${others[@]}"; do
+        echo "other patcher: ${f}"
+    done
+    return "$rc"
+}
+
+nonag_install() {
+    local replace=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --replace) replace=true ;;
+            --quiet)   NONAG_QUIET=true ;;
+            *) nonag_usage >&2; nonag_die "unknown option for install: $1" ;;
+        esac
+        shift
+    done
+    nonag_require_root
+    [[ -f "$NONAG_LIB" ]] || nonag_die "${NONAG_LIB} not found -- is ${NONAG_PKG} installed?"
+
+    local self
+    self="$(readlink -f -- "${BASH_SOURCE[0]}")"
+    [[ -f "$self" ]] || nonag_die "cannot locate this script; copy it to ${NONAG_INSTALL_PATH} first"
+    mkdir -p -- "$(dirname -- "$NONAG_SBIN")"
+    if [[ "$self" != "$(readlink -f -- "$NONAG_SBIN")" ]]; then
+        install -m 0755 -- "$self" "$NONAG_SBIN"
+        nonag_info "installed ${NONAG_SBIN}"
+    fi
+
+    nonag_remove_legacy
+
+    local -a others=()
+    mapfile -t others < <(nonag_find_other_patchers)
+    local f
+    if (( ${#others[@]} > 0 )); then
+        if [[ "$replace" == true ]]; then
+            for f in "${others[@]}"; do
+                rm -f -- "$f"
+                nonag_info "removed other nag patcher ${f}"
+            done
+        else
+            nonag_warn "other nag patchers found; they patch the same file:"
+            for f in "${others[@]}"; do
+                nonag_warn "  ${f}"
+            done
+            nonag_warn "re-run with --replace to remove them"
+        fi
+    fi
+
+    nonag_write_hook
+    nonag_info "installed dpkg hook ${NONAG_HOOK}"
+
+    nonag_apply || nonag_die "patching ${NONAG_LIB} failed (journalctl -t pve-nonag)"
+
+    case "$(nonag_state)" in
+        patched)     nonag_info "subscription dialog hidden ($(nonag_toolkit_version))" ;;
+        unpatchable) nonag_warn "dialog pattern not found in ${NONAG_PKG} $(nonag_toolkit_version); nothing patched" ;;
+        *)           nonag_warn "file is still unpatched; see: pve-nonag status" ;;
+    esac
+}
+
+nonag_uninstall() {
+    nonag_require_root
+    local version backup
+    version="$(nonag_toolkit_version)"
+    backup="$(nonag_backup_path "$version")"
+
+    rm -f -- "$NONAG_HOOK"
+    nonag_remove_legacy
+    nonag_info "removed dpkg hook ${NONAG_HOOK}"
+
+    if [[ -f "$NONAG_LIB" ]] && nonag_is_patched "$NONAG_LIB"; then
+        if [[ -f "$backup" ]] && ! nonag_is_patched "$backup"; then
+            NONAG_TMP="$(mktemp "${NONAG_LIB}.pve-nonag.XXXXXX")"
+            cat -- "$backup" > "$NONAG_TMP"
+            nonag_commit_tmp || nonag_die "cannot restore ${NONAG_LIB} from ${backup}"
+            nonag_info "restored pristine proxmoxlib.js from ${backup}"
+        else
+            nonag_info "no backup for ${version}; reinstalling ${NONAG_PKG}"
+            apt-get install --reinstall -y "$NONAG_PKG" \
+                || nonag_die "reinstall failed; run: apt-get install --reinstall ${NONAG_PKG}"
+        fi
+        nonag_restart_pveproxy
+    fi
+
+    rm -rf -- "$NONAG_STATE_DIR"
+    rm -f -- "$NONAG_SBIN"
+    nonag_info "uninstalled"
+}
+
+main() {
+    local cmd="${1:-help}"
+    if [[ $# -gt 0 ]]; then shift; fi
+    case "$cmd" in
+        install)   nonag_install "$@" ;;
+        apply)     nonag_apply ;;
+        status)
+            local rc=0
+            nonag_status || rc=$?
+            exit "$rc"
+            ;;
+        uninstall) nonag_uninstall ;;
+        help|-h|--help) nonag_usage ;;
+        *) nonag_usage >&2; exit 64 ;;
+    esac
+}
+
+main "$@"
